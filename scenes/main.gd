@@ -11,6 +11,14 @@ const HurricanLevelData = preload("res://scripts/hurrican_level_data.gd")
 const HurricanBossTrigger = preload("res://scripts/objects/boss_trigger.gd")
 const HurricanSpiderBoss = preload("res://scripts/objects/spider_boss.gd")
 
+const ArcadeNav = preload("res://addons/arcade_ui/arcade_nav.gd")
+const ArcadeMenuShell = preload("res://addons/arcade_ui/arcade_menu_shell.gd")
+const ArcadeNameModal = preload("res://addons/arcade_ui/arcade_name_modal.gd")
+const ArcadePauseOverlay = preload("res://addons/arcade_ui/arcade_pause_overlay.gd")
+const ArcadeMatchOverOverlay = preload("res://addons/arcade_ui/arcade_match_over_overlay.gd")
+const ArcadeLeaderboard = preload("res://addons/arcade_ui/arcade_leaderboard.gd")
+const ArcadeTouchOverlay = preload("res://addons/arcade_ui/arcade_touch_overlay.gd")
+
 @export var level_path: String = "res://assets/levels/jungle.map"
 
 var player: HurricanPlayer
@@ -25,6 +33,20 @@ var spider_boss: HurricanSpiderBoss
 var world_env: WorldEnvironment
 var is_hd_mode: bool = false
 
+var in_lobby: bool = true
+var pilot_name: String = "HURRICAN"
+var ui_canvas: CanvasLayer
+var ui_shell: ArcadeMenuShell
+var ui_gfx_btn: Button
+var ui_name_btn: Button
+var ui_lb_btn: Button
+var ui_lb_label: Label
+var ui_pause: ArcadePauseOverlay
+var ui_match_over: ArcadeMatchOverOverlay
+var ui_name_modal: ArcadeNameModal
+var ui_touch: ArcadeTouchOverlay
+var arcade_lb: ArcadeLeaderboard
+
 func _ready() -> void:
 	if level_path != "" and FileAccess.file_exists(level_path):
 		_load_hurrican_level(level_path)
@@ -35,6 +57,8 @@ func _ready() -> void:
 	_setup_environment()
 	_setup_music()
 	_bind_boss_events()
+	_setup_arcade_ui()
+	_enter_lobby()
 
 func _setup_environment() -> void:
 	world_env = WorldEnvironment.new()
@@ -49,12 +73,157 @@ func _setup_environment() -> void:
 	add_child(world_env)
 
 func _unhandled_input(event: InputEvent) -> void:
+	if in_lobby:
+		return
+	if event.is_action_pressed("ui_cancel"):
+		get_tree().paused = true
+		if ui_pause:
+			ui_pause.open()
+		return
 	if event is InputEventKey and event.pressed and not event.echo:
 		if event.keycode == KEY_F2:
 			toggle_graphics_mode()
 	elif event is InputEventJoypadButton and event.pressed:
 		if event.button_index in [JOY_BUTTON_BACK, JOY_BUTTON_MISC1]:
 			toggle_graphics_mode()
+
+func _setup_arcade_ui() -> void:
+	ui_canvas = CanvasLayer.new()
+	ui_canvas.layer = 30
+	add_child(ui_canvas)
+
+	arcade_lb = ArcadeLeaderboard.new("hurrican")
+
+	ui_shell = ArcadeMenuShell.new("HURRICAN GODOT", "2D Action-Platformer")
+	ui_shell.set_singleplayer_mode(true, "🎨 GRAFIK & STAGE", "👤 PILOT", "📊 HIGHSCORES")
+	ui_canvas.add_child(ui_shell)
+	ui_shell.start_requested.connect(_start_game)
+	ui_shell.music_volume_changed.connect(func(v: float):
+		var db := -80.0 if v <= 0.01 else linear_to_db(v) - 6.0
+		if stage_music_player: stage_music_player.volume_db = db
+		if boss_music_player: boss_music_player.volume_db = db
+	)
+
+	ui_gfx_btn = Button.new()
+	ui_gfx_btn.custom_minimum_size = Vector2(440, 48)
+	ui_gfx_btn.pressed.connect(func():
+		toggle_graphics_mode()
+		_update_arena_ui()
+		_update_summary()
+	)
+	ui_shell.arena_box.add_child(ui_gfx_btn)
+	ui_shell.wire_subpage_focus(ArcadeMenuShell.Page.ARENA, [ui_gfx_btn])
+
+	ui_name_btn = Button.new()
+	ui_name_btn.custom_minimum_size = Vector2(420, 48)
+	ui_name_btn.pressed.connect(func(): ui_name_modal.open(0, pilot_name))
+	ui_shell.match_box.add_child(ui_name_btn)
+	ui_shell.wire_subpage_focus(ArcadeMenuShell.Page.MATCH, [ui_name_btn])
+
+	var lb_row := HBoxContainer.new()
+	lb_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	lb_row.add_theme_constant_override("separation", 12)
+	ui_shell.extra_box.add_child(lb_row)
+	ui_lb_btn = Button.new()
+	ui_lb_btn.text = "REFRESH"
+	ui_lb_btn.custom_minimum_size = Vector2(180, 40)
+	ui_lb_btn.pressed.connect(_refresh_lb)
+	lb_row.add_child(ui_lb_btn)
+	var lb_reset := Button.new()
+	lb_reset.text = "RESET"
+	lb_reset.custom_minimum_size = Vector2(150, 40)
+	lb_reset.pressed.connect(func():
+		arcade_lb.reset_all()
+		_refresh_lb()
+	)
+	lb_row.add_child(lb_reset)
+	ui_lb_label = Label.new()
+	ui_lb_label.custom_minimum_size = Vector2(540, 160)
+	ui_lb_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	ui_shell.extra_box.add_child(ui_lb_label)
+	ArcadeNav.wire_row_focus([ui_lb_btn, lb_reset], true)
+	ui_shell.wire_subpage_focus(ArcadeMenuShell.Page.EXTRA, [ui_lb_btn])
+
+	ui_pause = ArcadePauseOverlay.new()
+	ui_canvas.add_child(ui_pause)
+	ui_pause.resumed.connect(func(): get_tree().paused = false)
+	ui_pause.restarted.connect(func():
+		get_tree().paused = false
+		_start_game()
+	)
+	ui_pause.returned_to_lobby.connect(func():
+		get_tree().paused = false
+		_enter_lobby()
+	)
+
+	ui_match_over = ArcadeMatchOverOverlay.new()
+	ui_canvas.add_child(ui_match_over)
+	ui_match_over.rematch_pressed.connect(_start_game)
+	ui_match_over.lobby_pressed.connect(_enter_lobby)
+
+	ui_name_modal = ArcadeNameModal.new()
+	ui_canvas.add_child(ui_name_modal)
+	ui_name_modal.name_confirmed.connect(func(_s: int, new_name: String):
+		pilot_name = new_name
+		_update_match_ui()
+		_update_summary()
+	)
+
+	ui_touch = ArcadeTouchOverlay.new()
+	ui_canvas.add_child(ui_touch)
+	ui_touch.set_gameplay_active(false)
+
+	_update_arena_ui()
+	_update_match_ui()
+	_refresh_lb()
+	_update_summary()
+
+func _update_arena_ui() -> void:
+	if ui_gfx_btn:
+		ui_gfx_btn.text = "GRAFIK: %s" % ("HD + LIGHTING (2026)" if is_hd_mode else "RETRO PIXEL (2007)")
+
+func _update_match_ui() -> void:
+	if ui_name_btn:
+		ui_name_btn.text = "PILOTNAME: %s (ÄNDERN)" % pilot_name
+
+func _update_summary() -> void:
+	if ui_shell:
+		ui_shell.set_summary("%s | %s" % [pilot_name, "HD 2026" if is_hd_mode else "Retro 2007"])
+
+func _refresh_lb() -> void:
+	if ui_lb_label and arcade_lb:
+		ui_lb_label.text = arcade_lb.format_table("Score", 8)
+
+func _enter_lobby() -> void:
+	in_lobby = true
+	if hud:
+		hud.visible = false
+	if player:
+		player.set_physics_process(false)
+	if stage_music_player and stage_music_player.playing:
+		stage_music_player.stop()
+	if ui_match_over:
+		ui_match_over.visible = false
+	if ui_touch:
+		ui_touch.set_gameplay_active(false)
+	if ui_shell:
+		ui_shell.visible = true
+		ui_shell.show_page(ArcadeMenuShell.Page.MAIN)
+
+func _start_game() -> void:
+	in_lobby = false
+	if ui_shell:
+		ui_shell.visible = false
+	if ui_match_over:
+		ui_match_over.visible = false
+	if hud:
+		hud.visible = true
+	if ui_touch:
+		ui_touch.set_gameplay_active(true)
+	if player:
+		player.set_physics_process(true)
+	if stage_music_player and stage_music_player.stream and is_inside_tree() and not stage_music_player.playing:
+		stage_music_player.play()
 
 func toggle_graphics_mode() -> void:
 	is_hd_mode = not is_hd_mode
